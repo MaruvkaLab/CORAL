@@ -105,6 +105,9 @@ class MultipleSpeciesMutationExtractor:
         if ref_upper not in distinct:
             return None, None
         triplet_context = buffer[0][2].upper() + ref_upper + buffer[2][2].upper()
+        # A/C/G/T only, as in trio mode
+        if not set(triplet_context + "".join(distinct)) <= set("ACGT"):
+            return None, None
 
         if len(distinct) > 1:   # variable across the ingroup -> CSV row
             mutation_row = [
@@ -186,8 +189,10 @@ class MultipleSpeciesMutationExtractor:
             with open(triplets_path) as tf:
                 self.triplet_counts = json.load(tf)
         elif self.parallel_scan:
-            from .parallel import scan_pileup_parallel   # keeps mp off the serial path
-            self.triplet_counts = scan_pileup_parallel(self, csv_path, triplets_path, header)
+            from .bam_extractor import scan_multi
+            self.triplet_counts = scan_multi(self.ref_fasta, self.bams, csv_path, triplets_path, header,
+                                             cores=self.scan_jobs or self.cores, indel_window=self.indel_window,
+                                             verbose=self.verbose)
         else:
             self.triplet_counts = self._scan_pileup_serial(csv_path, triplets_path, header)
 

@@ -725,3 +725,62 @@ class BamTrioExtractor:
                            self.taxon1: dict(near_mut1), self.taxon2: dict(near_mut2)}, f, indent=1)
         log(f"Saved mutation counts to {self.out_json1} and {self.out_json2}", self.verbose)
         log(f"Saved triplet counts to {self.trip_out_json1} and {self.trip_out_json2}", self.verbose)
+
+
+def _scan_multi_tile(task):
+    """Multi-species rows (chrom, pos, left, right, reference, one base per sample) and opportunities in one tile,
+    with the rules of the pileup scan's _detect_site."""
+    bams, fasta_path, chrom, lo, hi, length, indel_window = task
+    a, b = tile_scan_span(lo, hi, length, indel_window)
+    ref = np.frombuffer(_opened('fasta', fasta_path).fetch(chrom, a, b).upper().encode(), np.uint8)
+    scans = [scan_region(_opened('bam', bam), chrom, a, b) for bam in bams]
+    clean = np.ones(b - a, bool)
+    events = np.zeros(b - a, bool)
+    for covered, _, disagree, deleted, inserted in scans:
+        clean &= covered & ~disagree & ~deleted & ~inserted
+        events |= deleted | inserted
+    mid = np.flatnonzero(clean[:-2] & clean[1:-1] & clean[2:]) + 1 if b - a >= 3 else np.empty(0, np.int64)
+    mid = mid[(mid >= lo - a) & (mid < hi - a)]
+    if indel_window > 1 and mid.size:
+        mid = mid[~_near_indel(events, mid, indel_window)]
+
+    bases = np.stack([s[1] for s in scans])
+    flanks = (bases[:, mid - 1] == ref[mid - 1]).all(0) & (bases[:, mid + 1] == ref[mid + 1]).all(0)
+    has_ref = (bases[:, mid] == ref[mid]).any(0)
+    acgt = _acgt([ref], mid, (-1, 0, 1)) & (_CODE[bases[:, mid]] < 4).all(0)
+    mid = mid[flanks & has_ref & acgt]
+
+    trips = {}
+    if mid.size:
+        _tally(*_keyed((ref[mid - 1], ref[mid], ref[mid + 1]), lambda p, c, n: p + c + n), trips)
+    var = mid[(bases[:, mid] != ref[mid]).any(0)]
+    cols = np.vstack([ref[var - 1], ref[var + 1], ref[var], bases[:, var]]).T
+    rows = "".join(f"{chrom},{a + p + 1},{','.join(map(chr, c))}\n" for p, c in zip(var.tolist(), cols.tolist()))
+    return rows, trips
+
+
+def scan_multi(ref_fasta, bams, csv_path, triplets_path, header, cores=1, indel_window=1, tile_bp=1_000_000,
+               verbose=True):
+    """Write matching_bases.csv.gz and triplets.json from the BAMs, as the multi-species pileup scan does;
+    return the opportunities."""
+    if os.path.exists(triplets_path):
+        os.remove(triplets_path)
+    spans = tile_spans(ref_fasta + ".fai", bams, tile_bp)
+    tasks = [(list(bams), ref_fasta, chrom, lo, hi, length, indel_window) for chrom, lo, hi, length in spans]
+    log(f"Scanning the BAMs directly: {len(tasks)} tiles of {tile_bp:,} bp...", verbose)
+    trips = defaultdict(int)
+    with gzip.open(csv_path + ".tmp", "wt") as out:
+        out.write(",".join(header) + "\n")
+
+        def handle(result):
+            rows, t = result
+            out.write(rows)
+            for k, v in t.items():
+                trips[k] += v
+
+        run_tiles(tasks, _scan_multi_tile, cores, handle)
+    os.replace(csv_path + ".tmp", csv_path)
+    with open(triplets_path + ".tmp", "w") as f:
+        json.dump(dict(trips), f, indent=2)
+    os.replace(triplets_path + ".tmp", triplets_path)
+    return dict(trips)
